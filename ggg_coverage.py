@@ -77,7 +77,7 @@ def scan_coverage(container):
     )
 
     report = {
-        "coverage_version": 1,
+        "coverage_version": 2,
         "scanned_at": now.isoformat(),
         "start_date": day.date().isoformat(),
         "end_date_exclusive": end.date().isoformat(),
@@ -87,6 +87,7 @@ def scan_coverage(container):
             "expected_hours": 0,
             "raw_hours": 0,
             "documented_empty_hours": 0,
+            "invalid_empty_hours": 0,
             "unexplained_missing_hours": 0,
             "conflicting_hours": 0,
             "missing_staging_hours": 0,
@@ -111,7 +112,24 @@ def scan_coverage(container):
         raw = expected & raw_ids
         empty = expected & empty_ids
         conflicts = raw & empty
-        documented_empty = empty - raw
+        documented_empty = set()
+        validated_markers = []
+        invalid_markers = []
+
+        for change_id in sorted(empty - raw):
+            try:
+                marker = validate_empty_marker(
+                    container, change_id
+                )
+                validated_markers.append(marker)
+                documented_empty.add(change_id)
+
+            except (ValueError, TypeError) as exc:
+                invalid_markers.append({
+                    "change_id": change_id,
+                    "error": str(exc),
+                })
+
         unexplained = expected - raw - empty
 
         staging_prefix = (
@@ -141,7 +159,11 @@ def scan_coverage(container):
             )
         }
 
-        coverage_complete = not unexplained and not conflicts
+        coverage_complete = (
+            not unexplained
+            and not conflicts
+            and not invalid_markers
+        )
 
         # Do not schedule staging regeneration for days
         # that already have both a daily file and manifest.
@@ -169,6 +191,9 @@ def scan_coverage(container):
             unexplained
         )
         summary["conflicting_hours"] += len(conflicts)
+        summary["invalid_empty_hours"] += len(
+            invalid_markers
+        )
         summary["missing_staging_hours"] += len(
             recovery_required
         )
@@ -183,6 +208,7 @@ def scan_coverage(container):
 
         if (
             documented_empty
+            or invalid_markers
             or unexplained
             or conflicts
             or missing_staging
@@ -192,6 +218,8 @@ def scan_coverage(container):
             report["issues"].append({
                 "date": day_string,
                 "expected_hours": 24,
+                "validated_empty_markers": validated_markers,
+                "invalid_empty_markers": invalid_markers,
                 "raw_hours": len(raw),
                 "documented_empty_ids": sorted(
                     documented_empty
