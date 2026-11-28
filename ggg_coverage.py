@@ -1,0 +1,217 @@
+
+"""Read-only coverage reconciliation for GGG currency exchange data."""
+
+from datetime import datetime, timedelta, timezone
+
+RAW_ROOT = "ggg/poe2/hourly"
+EMPTY_ROOT = "ggg/poe2/empty"
+STAGING_ROOT = "analytics/ggg/poe2/staging_v1"
+DAILY_ROOT = "analytics/ggg/poe2/daily_v1"
+MANIFEST_ROOT = "analytics/ggg/poe2/manifests/daily_v1"
+
+HOUR = 3600
+
+# Earliest confirmed historical snapshot.
+HISTORY_START = 1734048000
+
+
+def list_names(container, prefix):
+    """Return the blob names under a storage prefix."""
+    return {
+        blob.name
+        for blob in container.list_blobs(
+            name_starts_with=f"{prefix}/"
+        )
+    }
+
+
+def extract_ids(names, suffix):
+    """Extract valid hour-aligned snapshot IDs."""
+    ids = set()
+
+    for name in names:
+        filename = name.rsplit("/", 1)[-1]
+
+        if not filename.endswith(suffix):
+            continue
+
+        value = filename[:-len(suffix)]
+
+        if value.isdigit():
+            change_id = int(value)
+
+            if change_id > 0 and change_id % HOUR == 0:
+                ids.add(change_id)
+
+    return ids
+
+
+def scan_coverage(container):
+    """Inspect storage coverage without modifying any blobs."""
+
+    now = datetime.now(timezone.utc)
+
+    raw_names = list_names(container, RAW_ROOT)
+    empty_names = list_names(container, EMPTY_ROOT)
+    staging_names = list_names(container, STAGING_ROOT)
+    daily_names = list_names(container, DAILY_ROOT)
+    manifest_names = list_names(container, MANIFEST_ROOT)
+
+    raw_ids = extract_ids(raw_names, ".json")
+    empty_ids = extract_ids(empty_names, ".json")
+
+    # Only evaluate completed UTC days.
+    end = now.replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
+    day = datetime.fromtimestamp(
+        HISTORY_START,
+        tz=timezone.utc,
+    )
+
+    report = {
+        "coverage_version": 1,
+        "scanned_at": now.isoformat(),
+        "start_date": day.date().isoformat(),
+        "end_date_exclusive": end.date().isoformat(),
+        "read_only": True,
+        "summary": {
+            "days_scanned": 0,
+            "expected_hours": 0,
+            "raw_hours": 0,
+            "documented_empty_hours": 0,
+            "unexplained_missing_hours": 0,
+            "conflicting_hours": 0,
+            "missing_staging_hours": 0,
+            "missing_daily_files": 0,
+            "missing_manifests": 0,
+            "days_ready_for_compaction": 0,
+            "days_ready_with_empty_hours": 0,
+        },
+        "issues": [],
+    }
+
+    summary = report["summary"]
+
+    while day < end:
+        day_string = day.date().isoformat()
+        start_id = int(day.timestamp())
+
+        expected = set(
+            range(start_id, start_id + 86400, HOUR)
+        )
+
+        raw = expected & raw_ids
+        empty = expected & empty_ids
+        conflicts = raw & empty
+        documented_empty = empty - raw
+        unexplained = expected - raw - empty
+
+        staging_prefix = (
+            f"{STAGING_ROOT}/year={day:%Y}/"
+            f"month={day:%m}/day={day:%d}"
+        )
+
+        daily_path = (
+            f"{DAILY_ROOT}/year={day:%Y}/"
+            f"month={day:%m}/{day_string}.parquet"
+        )
+
+        manifest_path = (
+            f"{MANIFEST_ROOT}/year={day:%Y}/"
+            f"month={day:%m}/{day_string}.json"
+        )
+
+        has_daily = daily_path in daily_names
+        has_manifest = manifest_path in manifest_names
+
+        missing_staging = {
+            change_id
+            for change_id in raw
+            if (
+                f"{staging_prefix}/{change_id}.parquet"
+                not in staging_names
+            )
+        }
+
+        coverage_complete = not unexplained and not conflicts
+
+        # Do not schedule staging regeneration for days
+        # that already have both a daily file and manifest.
+        # This preserves compatibility with future cleanup.
+        recovery_required = (
+            missing_staging
+            if not (has_daily and has_manifest)
+            else set()
+        )
+
+        ready = (
+            coverage_complete
+            and not missing_staging
+            and not has_daily
+            and not has_manifest
+        )
+
+        summary["days_scanned"] += 1
+        summary["expected_hours"] += 24
+        summary["raw_hours"] += len(raw)
+        summary["documented_empty_hours"] += len(
+            documented_empty
+        )
+        summary["unexplained_missing_hours"] += len(
+            unexplained
+        )
+        summary["conflicting_hours"] += len(conflicts)
+        summary["missing_staging_hours"] += len(
+            recovery_required
+        )
+        summary["missing_daily_files"] += int(not has_daily)
+        summary["missing_manifests"] += int(not has_manifest)
+
+        if ready:
+            if documented_empty:
+                summary["days_ready_with_empty_hours"] += 1
+            else:
+                summary["days_ready_for_compaction"] += 1
+
+        if (
+            documented_empty
+            or unexplained
+            or conflicts
+            or missing_staging
+            or not has_daily
+            or not has_manifest
+        ):
+            report["issues"].append({
+                "date": day_string,
+                "expected_hours": 24,
+                "raw_hours": len(raw),
+                "documented_empty_ids": sorted(
+                    documented_empty
+                ),
+                "unexplained_missing_ids": sorted(
+                    unexplained
+                ),
+                "conflicting_ids": sorted(conflicts),
+                "missing_staging_ids": sorted(
+                    missing_staging
+                ),
+                "recovery_required_ids": sorted(
+                    recovery_required
+                ),
+                "daily_exists": has_daily,
+                "manifest_exists": has_manifest,
+                "coverage_complete": coverage_complete,
+                "ready_for_compaction": ready,
+                "requires_empty_hour_support": bool(
+                    documented_empty
+                ),
+            })
+
+        day += timedelta(days=1)
+
+    return report
