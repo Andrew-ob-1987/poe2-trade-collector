@@ -31,7 +31,7 @@ def list_names(container, prefix):
     }
 
 
-def extract_ids(names, suffix):
+def extract_ids(names, suffix, prefix=None):
     """Extract valid hour-aligned snapshot IDs."""
     ids = set()
 
@@ -43,14 +43,23 @@ def extract_ids(names, suffix):
 
         value = filename[:-len(suffix)]
 
-        if value.isdigit():
-            change_id = int(value)
+        if not value.isascii() or not value.isdecimal():
+            continue
 
-            if change_id > 0 and change_id % HOUR == 0:
-                ids.add(change_id)
+        change_id = int(value)
+
+        if change_id <= 0 or change_id % HOUR != 0:
+            continue
+
+        if prefix is not None:
+            expected_path = f"{prefix}/{change_id}{suffix}"
+
+            if name != expected_path:
+                continue
+
+        ids.add(change_id)
 
     return ids
-
 
 def scan_coverage(container):
     """Inspect storage coverage without modifying any blobs."""
@@ -63,8 +72,8 @@ def scan_coverage(container):
     daily_names = list_names(container, DAILY_ROOT)
     manifest_names = list_names(container, MANIFEST_ROOT)
 
-    raw_ids = extract_ids(raw_names, ".json")
-    empty_ids = extract_ids(empty_names, ".json")
+    raw_ids = extract_ids(raw_names, ".json", prefix=RAW_ROOT)
+    empty_ids = extract_ids(empty_names, ".json", prefix=EMPTY_ROOT)
 
     # Only evaluate completed UTC days.
     end = now.replace(
