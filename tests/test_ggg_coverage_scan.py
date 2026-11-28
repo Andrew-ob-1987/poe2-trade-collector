@@ -191,3 +191,94 @@ def test_ignore_noncanonical_empty_path():
 
     assert report["summary"]["documented_empty_hours"] == 0
     assert report["summary"]["unexplained_missing_hours"] == 1
+
+def daily_file_path():
+    return (
+        f"{coverage.DAILY_ROOT}/"
+        f"year=2024/month=12/{DAY}.parquet"
+    )
+
+
+def daily_manifest_path():
+    return (
+        f"{coverage.MANIFEST_ROOT}/"
+        f"year=2024/month=12/{DAY}.json"
+    )
+
+
+def test_orphaned_daily_file():
+    container = complete_container()
+
+    container.upload_blob(
+        daily_file_path(),
+        b"parquet",
+    )
+
+    report = coverage.scan_coverage(container)
+    summary = report["summary"]
+    issue = report["issues"][0]
+
+    assert summary["orphaned_daily_files"] == 1
+    assert summary["orphaned_manifests"] == 0
+    assert summary["days_ready_for_compaction"] == 0
+
+    assert issue["storage_state"] == "orphaned_daily"
+    assert issue["manual_review_required"] is True
+    assert issue["recovery_required_ids"] == []
+
+
+def test_orphaned_manifest():
+    container = complete_container()
+
+    container.upload_blob(
+        daily_manifest_path(),
+        b"{}",
+    )
+
+    report = coverage.scan_coverage(container)
+    summary = report["summary"]
+    issue = report["issues"][0]
+
+    assert summary["orphaned_daily_files"] == 0
+    assert summary["orphaned_manifests"] == 1
+    assert summary["days_ready_for_compaction"] == 0
+
+    assert issue["storage_state"] == "orphaned_manifest"
+    assert issue["manual_review_required"] is True
+    assert issue["recovery_required_ids"] == []
+
+
+def test_orphaned_daily_blocks_staging_recovery():
+    container = complete_container()
+
+    del container.blobs[staging_path(HOURS[0])]
+
+    container.upload_blob(
+        daily_file_path(),
+        b"parquet",
+    )
+
+    report = coverage.scan_coverage(container)
+    issue = report["issues"][0]
+
+    assert issue["missing_staging_ids"] == [HOURS[0]]
+    assert issue["recovery_required_ids"] == []
+    assert issue["manual_review_required"] is True
+
+
+def test_orphaned_manifest_blocks_staging_recovery():
+    container = complete_container()
+
+    del container.blobs[staging_path(HOURS[0])]
+
+    container.upload_blob(
+        daily_manifest_path(),
+        b"{}",
+    )
+
+    report = coverage.scan_coverage(container)
+    issue = report["issues"][0]
+
+    assert issue["missing_staging_ids"] == [HOURS[0]]
+    assert issue["recovery_required_ids"] == []
+    assert issue["manual_review_required"] is True

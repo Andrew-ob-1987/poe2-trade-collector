@@ -112,6 +112,9 @@ def scan_coverage(container):
             "missing_staging_hours": 0,
             "missing_daily_files": 0,
             "missing_manifests": 0,
+            "orphaned_daily_files": 0,
+            "orphaned_manifests": 0,
+            "days_requiring_manual_review": 0,
             "days_ready_for_compaction": 0,
             "days_ready_with_empty_hours": 0,
         },
@@ -169,6 +172,24 @@ def scan_coverage(container):
         has_daily = daily_path in daily_names
         has_manifest = manifest_path in manifest_names
 
+        # Classify daily storage state.
+        if has_daily and has_manifest:
+            storage_state = "both_present"
+
+        elif has_daily:
+            storage_state = "orphaned_daily"
+
+        elif has_manifest:
+            storage_state = "orphaned_manifest"
+
+        else:
+            storage_state = "uncompacted"
+
+        manual_review_required = storage_state in (
+            "orphaned_daily",
+            "orphaned_manifest",
+        )
+
         missing_staging = {
             change_id
             for change_id in raw
@@ -184,20 +205,18 @@ def scan_coverage(container):
             and not invalid_markers
         )
 
-        # Do not schedule staging regeneration for days
-        # that already have both a daily file and manifest.
-        # This preserves compatibility with future cleanup.
+        # Only uncompacted days are eligible for
+        # staging regeneration at this stage.
         recovery_required = (
             missing_staging
-            if not (has_daily and has_manifest)
+            if storage_state == "uncompacted"
             else set()
         )
 
         ready = (
             coverage_complete
             and not missing_staging
-            and not has_daily
-            and not has_manifest
+            and storage_state == "uncompacted"
         )
 
         summary["days_scanned"] += 1
@@ -218,6 +237,16 @@ def scan_coverage(container):
         )
         summary["missing_daily_files"] += int(not has_daily)
         summary["missing_manifests"] += int(not has_manifest)
+
+        summary["orphaned_daily_files"] += int(
+            storage_state == "orphaned_daily"
+        )
+        summary["orphaned_manifests"] += int(
+            storage_state == "orphaned_manifest"
+        )
+        summary["days_requiring_manual_review"] += int(
+            manual_review_required
+        )
 
         if ready:
             if documented_empty:
@@ -255,6 +284,8 @@ def scan_coverage(container):
                 ),
                 "daily_exists": has_daily,
                 "manifest_exists": has_manifest,
+                "storage_state": storage_state,
+                "manual_review_required": manual_review_required,
                 "coverage_complete": coverage_complete,
                 "ready_for_compaction": ready,
                 "requires_empty_hour_support": bool(
@@ -265,7 +296,6 @@ def scan_coverage(container):
         day += timedelta(days=1)
 
     return report
-
 
 def validate_empty_marker(container, change_id):
     """Validate and fingerprint a recorded empty GGG response."""
