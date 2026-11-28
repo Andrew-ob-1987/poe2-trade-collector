@@ -8,6 +8,13 @@ import json
 
 from uuid import uuid4
 
+from azure.core import MatchConditions
+from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+)
+
 RAW_ROOT = "ggg/poe2/hourly"
 EMPTY_ROOT = "ggg/poe2/empty"
 STAGING_ROOT = "analytics/ggg/poe2/staging_v1"
@@ -328,6 +335,68 @@ def validate_empty_marker(container, change_id):
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
 
+def update_latest_report(
+    container,
+    latest_path,
+    payload,
+    scanned_at,
+    max_attempts=5,
+):
+    """Update latest only if the incoming report is newer."""
+
+    blob = container.get_blob_client(latest_path)
+
+    for attempt in range(max_attempts):
+        try:
+            download = blob.download_blob()
+            current_payload = download.readall()
+            current_etag = download.properties.etag
+
+        except (ResourceNotFoundError, FileNotFoundError):
+            # No latest report exists yet.
+            try:
+                blob.upload_blob(
+                    payload,
+                    overwrite=False,
+                )
+                return True
+
+            except ResourceExistsError:
+                # Another worker created it first.
+                continue
+
+        current_report = json.loads(current_payload)
+
+        current_timestamp = datetime.fromisoformat(
+            current_report["scanned_at"]
+        )
+
+        if current_timestamp.utcoffset() is None:
+            raise ValueError(
+                "Latest report timestamp lacks timezone"
+            )
+
+        if current_timestamp >= scanned_at:
+            return False
+
+        try:
+            blob.upload_blob(
+                payload,
+                overwrite=True,
+                etag=current_etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
+
+            return True
+
+        except (ResourceModifiedError, ResourceNotFoundError):
+            # Another worker changed or removed the blob.
+            # Read the latest version before retrying.
+            continue
+
+    raise RuntimeError(
+        "Latest coverage report update exceeded retry limit"
+    )
 
 def save_coverage_report(container, report):
     """Persist a coverage report and update the latest report."""
@@ -369,12 +438,14 @@ def save_coverage_report(container, report):
         allow_nan=False,
     ).encode("utf-8")
 
+    # Save the immutable historical report.
     container.upload_blob(
         history_path,
         payload,
         overwrite=False,
     )
 
+    # Independently verify the saved bytes.
     saved = container.download_blob(
         history_path
     ).readall()
@@ -384,16 +455,19 @@ def save_coverage_report(container, report):
             "Historical coverage report verification failed"
         )
 
-    container.upload_blob(
+    # Update latest using concurrency protection.
+    latest_updated = update_latest_report(
+        container,
         latest_path,
         payload,
-        overwrite=True,
+        scanned_at,
     )
 
     return {
         "status": "saved",
         "history_blob": history_path,
         "latest_blob": latest_path,
+        "latest_updated": latest_updated,
         "size_bytes": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
