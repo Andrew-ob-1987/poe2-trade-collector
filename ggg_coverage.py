@@ -3,6 +3,9 @@
 
 from datetime import datetime, timedelta, timezone
 
+import hashlib
+import json
+
 RAW_ROOT = "ggg/poe2/hourly"
 EMPTY_ROOT = "ggg/poe2/empty"
 STAGING_ROOT = "analytics/ggg/poe2/staging_v1"
@@ -215,3 +218,72 @@ def scan_coverage(container):
         day += timedelta(days=1)
 
     return report
+
+
+def validate_empty_marker(container, change_id):
+    """Validate and fingerprint a recorded empty GGG response."""
+
+    if (
+        type(change_id) is not int
+        or change_id <= 0
+        or change_id % HOUR != 0
+    ):
+        raise ValueError("Invalid expected change_id")
+
+    path = f"{EMPTY_ROOT}/{change_id}.json"
+
+    payload = container.download_blob(path).readall()
+    marker = json.loads(payload)
+
+    if not isinstance(marker, dict):
+        raise ValueError(f"Invalid marker object: {path}")
+
+    if (
+        type(marker.get("change_id")) is not int
+        or marker["change_id"] != change_id
+    ):
+        raise ValueError(f"Marker change_id mismatch: {path}")
+
+    if marker.get("status") != "empty_markets":
+        raise ValueError(f"Invalid marker status: {path}")
+
+    next_id = marker.get("next_change_id")
+
+    if (
+        type(next_id) is not int
+        or next_id <= change_id
+        or next_id % HOUR != 0
+    ):
+        raise ValueError(f"Invalid next_change_id: {path}")
+
+    checked_at = marker.get("checked_at")
+
+    if not isinstance(checked_at, str):
+        raise ValueError(f"Missing checked_at: {path}")
+
+    checked = datetime.fromisoformat(
+        checked_at.replace("Z", "+00:00")
+    )
+
+    if checked.utcoffset() is None:
+        raise ValueError(f"Missing timestamp timezone: {path}")
+
+    if checked.timestamp() < change_id + HOUR:
+        raise ValueError(f"Marker checked before hour closed: {path}")
+
+    if checked > datetime.now(timezone.utc):
+        raise ValueError(f"Future checked_at timestamp: {path}")
+
+    raw_path = f"{RAW_ROOT}/{change_id}.json"
+
+    if container.get_blob_client(raw_path).exists():
+        raise ValueError(f"Conflicting raw snapshot: {path}")
+
+    return {
+        "change_id": change_id,
+        "next_change_id": next_id,
+        "checked_at": checked_at,
+        "status": "empty_markets",
+        "blob": path,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
