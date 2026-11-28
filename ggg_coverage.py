@@ -6,11 +6,14 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
+from uuid import uuid4
+
 RAW_ROOT = "ggg/poe2/hourly"
 EMPTY_ROOT = "ggg/poe2/empty"
 STAGING_ROOT = "analytics/ggg/poe2/staging_v1"
 DAILY_ROOT = "analytics/ggg/poe2/daily_v1"
 MANIFEST_ROOT = "analytics/ggg/poe2/manifests/daily_v1"
+COVERAGE_ROOT = "analytics/ggg/poe2/coverage/v1"
 
 HOUR = 3600
 
@@ -313,5 +316,75 @@ def validate_empty_marker(container, change_id):
         "checked_at": checked_at,
         "status": "empty_markets",
         "blob": path,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def save_coverage_report(container, report):
+    """Persist a coverage report and update the latest report."""
+
+    if report.get("coverage_version") != 2:
+        raise ValueError("Unsupported coverage report version")
+
+    if report.get("read_only") is not True:
+        raise ValueError("Expected a read-only scan report")
+
+    scanned_at = datetime.fromisoformat(
+        report["scanned_at"]
+    )
+
+    if scanned_at.utcoffset() is None:
+        raise ValueError("Report timestamp lacks timezone")
+
+    scanned_at = scanned_at.astimezone(timezone.utc)
+
+    report_id = (
+        scanned_at.strftime("%Y%m%dT%H%M%S%fZ")
+        + "-"
+        + uuid4().hex
+    )
+
+    history_path = (
+        f"{COVERAGE_ROOT}/reports/"
+        f"year={scanned_at:%Y}/"
+        f"month={scanned_at:%m}/"
+        f"day={scanned_at:%d}/"
+        f"{report_id}.json"
+    )
+
+    latest_path = f"{COVERAGE_ROOT}/latest.json"
+
+    payload = json.dumps(
+        report,
+        indent=2,
+        allow_nan=False,
+    ).encode("utf-8")
+
+    container.upload_blob(
+        history_path,
+        payload,
+        overwrite=False,
+    )
+
+    saved = container.download_blob(
+        history_path
+    ).readall()
+
+    if saved != payload:
+        raise RuntimeError(
+            "Historical coverage report verification failed"
+        )
+
+    container.upload_blob(
+        latest_path,
+        payload,
+        overwrite=True,
+    )
+
+    return {
+        "status": "saved",
+        "history_blob": history_path,
+        "latest_blob": latest_path,
+        "size_bytes": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
