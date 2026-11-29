@@ -282,3 +282,147 @@ def test_orphaned_manifest_blocks_staging_recovery():
     assert issue["missing_staging_ids"] == [HOURS[0]]
     assert issue["recovery_required_ids"] == []
     assert issue["manual_review_required"] is True
+
+def complete_compacted_container():
+    container = complete_container()
+
+    sources = [
+        {
+            "blob": staging_path(change_id),
+            "change_id": change_id,
+            "rows": 1,
+        }
+        for change_id in HOURS
+    ]
+
+    manifest = {
+        "verification_version": 2,
+        "status": "verified",
+        "date": DAY,
+        "output": daily_file_path(),
+        "hours": 24,
+        "rows": 24,
+        "sources": sources,
+        "verified_at": "2024-12-14T01:00:00+00:00",
+        "cleanup_status": "disabled",
+        "input_sha256": "a" * 64,
+        "output_sha256": "a" * 64,
+    }
+
+    container.upload_blob(
+        daily_file_path(),
+        b"parquet",
+    )
+
+    container.upload_blob(
+        daily_manifest_path(),
+        json.dumps(manifest).encode("utf-8"),
+    )
+
+    return container
+
+
+def test_compacted_day_with_complete_staging():
+    container = complete_compacted_container()
+
+    report = coverage.scan_coverage(container)
+
+    assert report["summary"][
+        "unexpected_missing_staging_hours"
+    ] == 0
+
+    assert report["summary"][
+        "days_requiring_manual_review"
+    ] == 0
+
+    assert report["issues"] == []
+
+
+def test_compacted_day_with_missing_staging():
+    container = complete_compacted_container()
+
+    del container.blobs[staging_path(HOURS[0])]
+
+    report = coverage.scan_coverage(container)
+    issue = report["issues"][0]
+
+    assert report["summary"][
+        "unexpected_missing_staging_hours"
+    ] == 1
+
+    assert report["summary"][
+        "days_requiring_manual_review"
+    ] == 1
+
+    assert issue["manual_review_required"] is True
+    assert issue["cleanup_state"] == "disabled"
+    assert issue["unexpected_missing_staging_ids"] == [
+        HOURS[0]
+    ]
+    assert issue["recovery_required_ids"] == []
+
+
+def test_cleanup_claim_without_verified_record():
+    container = complete_compacted_container()
+
+    manifest = json.loads(
+        container.blobs[daily_manifest_path()]
+    )
+
+    manifest["cleanup_status"] = "completed"
+
+    container.upload_blob(
+        daily_manifest_path(),
+        json.dumps(manifest).encode("utf-8"),
+        overwrite=True,
+    )
+
+    del container.blobs[staging_path(HOURS[0])]
+
+    report = coverage.scan_coverage(container)
+    issue = report["issues"][0]
+
+    assert issue["manual_review_required"] is True
+    assert issue["cleanup_state"] == "unverified_claim"
+    assert issue["unexpected_missing_staging_ids"] == [
+        HOURS[0]
+    ]
+    assert issue["recovery_required_ids"] == []
+
+
+def test_corrupt_manifest_with_missing_staging():
+    container = complete_compacted_container()
+
+    container.upload_blob(
+        daily_manifest_path(),
+        b"invalid JSON",
+        overwrite=True,
+    )
+
+    del container.blobs[staging_path(HOURS[0])]
+
+    report = coverage.scan_coverage(container)
+    issue = report["issues"][0]
+
+    assert issue["manual_review_required"] is True
+    assert issue["cleanup_state"] == "invalid_manifest"
+    assert issue["unexpected_missing_staging_ids"] == [
+        HOURS[0]
+    ]
+    assert issue["recovery_required_ids"] == []
+
+
+def test_uncompacted_missing_staging_remains_recoverable():
+    container = complete_container()
+
+    del container.blobs[staging_path(HOURS[0])]
+
+    report = coverage.scan_coverage(container)
+    issue = report["issues"][0]
+
+    assert issue["manual_review_required"] is False
+    assert issue["cleanup_state"] == "not_applicable"
+    assert issue["unexpected_missing_staging_ids"] == []
+    assert issue["recovery_required_ids"] == [
+        HOURS[0]
+    ]

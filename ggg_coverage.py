@@ -110,10 +110,13 @@ def scan_coverage(container):
             "unexplained_missing_hours": 0,
             "conflicting_hours": 0,
             "missing_staging_hours": 0,
+            "unexpected_missing_staging_hours": 0,
             "missing_daily_files": 0,
             "missing_manifests": 0,
             "orphaned_daily_files": 0,
             "orphaned_manifests": 0,
+            "invalid_manifests": 0,
+            "unverified_cleanup_claims": 0,
             "days_requiring_manual_review": 0,
             "days_ready_for_compaction": 0,
             "days_ready_with_empty_hours": 0,
@@ -205,6 +208,50 @@ def scan_coverage(container):
             and not invalid_markers
         )
 
+        # Validate compacted-day manifest metadata.
+        cleanup_state = "not_applicable"
+        manifest_validation = None
+        manifest_error = None
+        unexpected_missing_staging = set()
+
+        if storage_state == "both_present":
+            try:
+                manifest_validation = validate_daily_manifest(
+                    container,
+                    day_string,
+                    daily_path,
+                    manifest_path,
+                )
+
+                cleanup_state = manifest_validation[
+                    "cleanup_state"
+                ]
+
+            except (ValueError, TypeError) as exc:
+                cleanup_state = "invalid_manifest"
+                manifest_error = str(exc)
+
+            # V2 manifests require all 24 hourly sources.
+            unexpected_missing_staging = {
+                change_id
+                for change_id in expected
+                if (
+                    f"{staging_prefix}/{change_id}.parquet"
+                    not in staging_names
+                )
+            }
+
+            # No cleanup operation is currently authorized.
+            # Missing staging behind compacted artifacts
+            # must therefore be reviewed manually.
+            if (
+                unexpected_missing_staging
+                or cleanup_state != "disabled"
+                or not coverage_complete
+                or documented_empty
+            ):
+                manual_review_required = True
+
         # Only uncompacted days are eligible for
         # staging regeneration at this stage.
         recovery_required = (
@@ -235,6 +282,10 @@ def scan_coverage(container):
         summary["missing_staging_hours"] += len(
             recovery_required
         )
+        summary["unexpected_missing_staging_hours"] += len(
+            unexpected_missing_staging
+        )
+
         summary["missing_daily_files"] += int(not has_daily)
         summary["missing_manifests"] += int(not has_manifest)
 
@@ -243,6 +294,12 @@ def scan_coverage(container):
         )
         summary["orphaned_manifests"] += int(
             storage_state == "orphaned_manifest"
+        )
+        summary["invalid_manifests"] += int(
+            cleanup_state == "invalid_manifest"
+        )
+        summary["unverified_cleanup_claims"] += int(
+            cleanup_state == "unverified_claim"
         )
         summary["days_requiring_manual_review"] += int(
             manual_review_required
@@ -260,6 +317,8 @@ def scan_coverage(container):
             or unexplained
             or conflicts
             or missing_staging
+            or unexpected_missing_staging
+            or manual_review_required
             or not has_daily
             or not has_manifest
         ):
@@ -279,12 +338,18 @@ def scan_coverage(container):
                 "missing_staging_ids": sorted(
                     missing_staging
                 ),
+                "unexpected_missing_staging_ids": sorted(
+                    unexpected_missing_staging
+                ),
                 "recovery_required_ids": sorted(
                     recovery_required
                 ),
                 "daily_exists": has_daily,
                 "manifest_exists": has_manifest,
                 "storage_state": storage_state,
+                "cleanup_state": cleanup_state,
+                "manifest_validation": manifest_validation,
+                "manifest_error": manifest_error,
                 "manual_review_required": manual_review_required,
                 "coverage_complete": coverage_complete,
                 "ready_for_compaction": ready,
@@ -296,6 +361,147 @@ def scan_coverage(container):
         day += timedelta(days=1)
 
     return report
+
+def validate_daily_manifest(
+    container,
+    day_string,
+    daily_path,
+    manifest_path,
+):
+    """Validate daily manifest metadata without modifying storage."""
+
+    payload = container.download_blob(
+        manifest_path
+    ).readall()
+
+    record = json.loads(payload)
+
+    if not isinstance(record, dict):
+        raise ValueError("Invalid manifest object")
+
+    if (
+        type(record.get("verification_version")) is not int
+        or record["verification_version"] != 2
+    ):
+        raise ValueError("Unsupported verification version")
+
+    if record.get("status") != "verified":
+        raise ValueError("Manifest is not verified")
+
+    if record.get("date") != day_string:
+        raise ValueError("Manifest date mismatch")
+
+    if record.get("output") != daily_path:
+        raise ValueError("Manifest output path mismatch")
+
+    if (
+        type(record.get("hours")) is not int
+        or record["hours"] != 24
+    ):
+        raise ValueError("Manifest must cover 24 hours")
+
+    rows = record.get("rows")
+
+    if type(rows) is not int or rows <= 0:
+        raise ValueError("Invalid manifest row count")
+
+    input_hash = record.get("input_sha256")
+    output_hash = record.get("output_sha256")
+
+    for fingerprint in (input_hash, output_hash):
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(
+                char not in "0123456789abcdef"
+                for char in fingerprint
+            )
+        ):
+            raise ValueError("Invalid manifest fingerprint")
+
+    if input_hash != output_hash:
+        raise ValueError("Manifest fingerprints differ")
+
+    verified_at = record.get("verified_at")
+
+    if not isinstance(verified_at, str):
+        raise ValueError("Missing verification timestamp")
+
+    verified = datetime.fromisoformat(
+        verified_at.replace("Z", "+00:00")
+    )
+
+    if verified.utcoffset() is None:
+        raise ValueError("Verification timestamp lacks timezone")
+
+    day = datetime.fromisoformat(
+        day_string
+    ).replace(tzinfo=timezone.utc)
+
+    if verified < day + timedelta(days=1):
+        raise ValueError("Manifest verified before day closed")
+
+    if verified > datetime.now(timezone.utc):
+        raise ValueError("Future verification timestamp")
+
+    sources = record.get("sources")
+
+    if not isinstance(sources, list) or len(sources) != 24:
+        raise ValueError("Invalid manifest source list")
+
+    staging_prefix = (
+        f"{STAGING_ROOT}/year={day:%Y}/"
+        f"month={day:%m}/day={day:%d}"
+    )
+
+    start_id = int(day.timestamp())
+    source_rows = 0
+
+    for hour, source in enumerate(sources):
+        if not isinstance(source, dict):
+            raise ValueError("Invalid manifest source")
+
+        expected_id = start_id + hour * HOUR
+
+        expected_path = (
+            f"{staging_prefix}/{expected_id}.parquet"
+        )
+
+        if source.get("blob") != expected_path:
+            raise ValueError("Manifest source path mismatch")
+
+        if (
+            type(source.get("change_id")) is not int
+            or source["change_id"] != expected_id
+        ):
+            raise ValueError("Manifest source change ID mismatch")
+
+        count = source.get("rows")
+
+        if type(count) is not int or count <= 0:
+            raise ValueError("Invalid source row count")
+
+        source_rows += count
+
+    if source_rows != rows:
+        raise ValueError("Manifest source row totals differ")
+
+    cleanup_status = record.get("cleanup_status")
+
+    if cleanup_status == "disabled":
+        cleanup_state = "disabled"
+    else:
+        cleanup_state = "unverified_claim"
+
+    return {
+        "verification_version": 2,
+        "rows": rows,
+        "sha256": output_hash,
+        "manifest_sha256": hashlib.sha256(
+            payload
+        ).hexdigest(),
+        "cleanup_state": cleanup_state,
+    }
 
 def validate_empty_marker(container, change_id):
     """Validate and fingerprint a recorded empty GGG response."""
