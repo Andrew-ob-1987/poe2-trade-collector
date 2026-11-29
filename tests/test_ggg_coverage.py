@@ -1,5 +1,8 @@
 from ggg_coverage import extract_ids
 
+import pytest
+import ggg_coverage as coverage
+
 
 def test_extract_ids_valid():
     names = {
@@ -52,3 +55,58 @@ def test_extract_ids_mixed():
         1734048000,
         1734051600,
     }
+
+def test_timestamp_prefixes_single_block():
+    assert coverage.timestamp_prefixes(
+        1734000000,
+        1734100000,
+    ) == ["17340"]
+
+
+def test_timestamp_prefixes_multiple_blocks():
+    assert coverage.timestamp_prefixes(
+        1734000000,
+        1734300000,
+    ) == [
+        "17340",
+        "17341",
+        "17342",
+    ]
+
+
+def test_timestamp_prefixes_unaligned_range():
+    prefixes = coverage.timestamp_prefixes(
+        1234,
+        1267,
+    )
+
+    for value in range(1200, 1300):
+        matched = any(
+            str(value).startswith(prefix)
+            for prefix in prefixes
+        )
+
+        assert matched == (1234 <= value < 1267)
+
+
+@pytest.mark.parametrize(
+    "start_id,end_id",
+    [
+        (0, 100),
+        (-1, 100),
+        (100, 100),
+        (200, 100),
+        ("100", 200),
+        (100, "200"),
+        (True, 200),
+    ],
+)
+def test_timestamp_prefixes_invalid_range(
+    start_id,
+    end_id,
+):
+    with pytest.raises(ValueError):
+        coverage.timestamp_prefixes(
+            start_id,
+            end_id,
+        )

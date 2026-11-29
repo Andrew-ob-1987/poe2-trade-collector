@@ -23,6 +23,7 @@ MANIFEST_ROOT = "analytics/ggg/poe2/manifests/daily_v1"
 COVERAGE_ROOT = "analytics/ggg/poe2/coverage/v1"
 
 HOUR = 3600
+MAX_BOUNDED_SCAN_DAYS = 7
 
 # Earliest confirmed historical snapshot.
 HISTORY_START = 1734048000
@@ -68,31 +69,271 @@ def extract_ids(names, suffix, prefix=None):
 
     return ids
 
-def scan_coverage(container):
-    """Inspect storage coverage without modifying any blobs."""
+def timestamp_prefixes(start_id, end_id):
+    """Return decimal prefixes covering an exclusive ID range."""
 
-    now = datetime.now(timezone.utc)
+    if (
+        type(start_id) is not int
+        or type(end_id) is not int
+        or start_id <= 0
+        or end_id <= start_id
+    ):
+        raise ValueError("Invalid timestamp range")
 
-    raw_names = list_names(container, RAW_ROOT)
-    empty_names = list_names(container, EMPTY_ROOT)
-    staging_names = list_names(container, STAGING_ROOT)
-    daily_names = list_names(container, DAILY_ROOT)
-    manifest_names = list_names(container, MANIFEST_ROOT)
+    prefixes = []
+    current = start_id
 
-    raw_ids = extract_ids(raw_names, ".json", prefix=RAW_ROOT)
-    empty_ids = extract_ids(empty_names, ".json", prefix=EMPTY_ROOT)
+    while current < end_id:
+        block_size = 1
 
-    # Only evaluate completed UTC days.
-    end = now.replace(
+        while (
+            current % (block_size * 10) == 0
+            and current + block_size * 10 <= end_id
+        ):
+            block_size *= 10
+
+        prefixes.append(str(current // block_size))
+        current += block_size
+
+    return prefixes
+
+def resolve_coverage_range(
+    now,
+    start_date=None,
+    end_date=None,
+):
+    """Resolve and validate an exclusive UTC date range."""
+
+    history_start = datetime.fromtimestamp(
+        HISTORY_START,
+        tz=timezone.utc,
+    )
+
+    completed_day_boundary = now.astimezone(
+        timezone.utc
+    ).replace(
         hour=0,
         minute=0,
         second=0,
         microsecond=0,
     )
 
-    day = datetime.fromtimestamp(
-        HISTORY_START,
-        tz=timezone.utc,
+    def parse_date(value, field_name):
+        if not isinstance(value, str):
+            raise ValueError(
+                f"{field_name} must be a YYYY-MM-DD string"
+            )
+
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} must be YYYY-MM-DD"
+            ) from exc
+
+        if parsed.date().isoformat() != value:
+            raise ValueError(
+                f"{field_name} must be YYYY-MM-DD"
+            )
+
+        return parsed.replace(tzinfo=timezone.utc)
+
+    start = (
+        history_start
+        if start_date is None
+        else parse_date(start_date, "start_date")
+    )
+
+    end = (
+        completed_day_boundary
+        if end_date is None
+        else parse_date(end_date, "end_date")
+    )
+
+    if start < history_start:
+        raise ValueError(
+            "start_date precedes available history"
+        )
+
+    if end > completed_day_boundary:
+        raise ValueError(
+            "end_date includes incomplete UTC days"
+        )
+
+    if start >= end:
+        raise ValueError(
+            "start_date must precede end_date"
+        )
+
+    return start, end
+
+def list_bounded_snapshot_names(
+    container,
+    root,
+    start,
+    end,
+    suffix,
+):
+    """List canonical hourly snapshots within a UTC range."""
+
+    start_id = int(start.timestamp())
+    end_id = int(end.timestamp())
+
+    block_size = 100000
+
+    first_block = start_id // block_size
+    last_block = (end_id - 1) // block_size
+
+    names = set()
+
+    for block in range(first_block, last_block + 1):
+        prefix = f"{root}/{block}"
+
+        for blob in container.list_blobs(
+            name_starts_with=prefix
+        ):
+            names.add(blob.name)
+
+    ids = extract_ids(
+        names,
+        suffix,
+        prefix=root,
+    )
+
+    return {
+        f"{root}/{change_id}{suffix}"
+        for change_id in ids
+        if start_id <= change_id < end_id
+    }
+
+
+def list_bounded_partition_names(
+    container,
+    root,
+    start,
+    end,
+    hourly=False,
+):
+    """List date-partitioned blobs within a UTC range."""
+
+    names = set()
+    day = start
+
+    while day < end:
+        partition = (
+            f"{root}/year={day:%Y}/"
+            f"month={day:%m}"
+        )
+
+        if hourly:
+            prefix = f"{partition}/day={day:%d}/"
+        else:
+            prefix = f"{partition}/{day:%Y-%m-%d}."
+
+        for blob in container.list_blobs(
+            name_starts_with=prefix
+        ):
+            names.add(blob.name)
+
+        day += timedelta(days=1)
+
+    return names
+
+
+def list_coverage_inventory(
+    container,
+    start,
+    end,
+    full_scan=False,
+):
+    """Choose full or bounded storage inventory queries."""
+
+    scan_days = (end - start).days
+
+    if full_scan or scan_days > MAX_BOUNDED_SCAN_DAYS:
+        return (
+            list_names(container, RAW_ROOT),
+            list_names(container, EMPTY_ROOT),
+            list_names(container, STAGING_ROOT),
+            list_names(container, DAILY_ROOT),
+            list_names(container, MANIFEST_ROOT),
+        )
+
+    return (
+        list_bounded_snapshot_names(
+            container,
+            RAW_ROOT,
+            start,
+            end,
+            ".json",
+        ),
+        list_bounded_snapshot_names(
+            container,
+            EMPTY_ROOT,
+            start,
+            end,
+            ".json",
+        ),
+        list_bounded_partition_names(
+            container,
+            STAGING_ROOT,
+            start,
+            end,
+            hourly=True,
+        ),
+        list_bounded_partition_names(
+            container,
+            DAILY_ROOT,
+            start,
+            end,
+        ),
+        list_bounded_partition_names(
+            container,
+            MANIFEST_ROOT,
+            start,
+            end,
+        ),
+    )
+
+def scan_coverage(
+    container,
+    start_date=None,
+    end_date=None,
+):
+    """Inspect storage coverage without modifying any blobs."""
+
+    now = datetime.now(timezone.utc)
+
+    day, end = resolve_coverage_range(
+        now,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    full_scan = (
+        start_date is None
+        and end_date is None
+    )
+
+    (
+        raw_names,
+        empty_names,
+        staging_names,
+        daily_names,
+        manifest_names,
+    ) = list_coverage_inventory(
+        container,
+        day,
+        end,
+        full_scan=full_scan,
+    )
+
+    raw_ids = extract_ids(
+        raw_names, ".json", prefix=RAW_ROOT
+    )
+
+    empty_ids = extract_ids(
+        empty_names, ".json", prefix=EMPTY_ROOT
     )
 
     report = {
